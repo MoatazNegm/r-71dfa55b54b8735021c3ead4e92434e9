@@ -22,11 +22,14 @@ repo's NAME and the path, never a URL or a token.
   close --id J                                   the asking master took the result over: the job leaves the list
   clean                                          this master's finished jobs leave the sync repo (daily)
 The service bids by itself for a job whose stage is free here, fetches the files and wakes the supervisor
-(job:N for a job won here, job_done:N for a result of a job asked here). Every command prints ONE line of JSON."""
+(job:N for a job won here, job_done:N for a result of a job asked here). Every command prints ONE line of JSON.
+An offer asked here that nobody won is announced again every ANNOUNCE_EVERY seconds: as a job_note of type "received"
+WITH a code "re:<stage>:<item>" (without a code "received" still only confirms a result), because the broker relays it
+for an unwon offer and emits nothing for a second put of a known job."""
 import argparse, json, os, re, secrets, shutil, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import master_records as R
-from qnx_common import Locked, Refused, now, read_json, write_json
+from qnx_common import CODE_RE, Locked, Refused, now, read_json, write_json
 
 PUT, BID, NOTE, DONE = "qnx.m.job.put", "qnx.m.job.bid", "qnx.m.job.note", "qnx.m.job.done"
 STAGES = {"slicing": ("slicer", "challenger"), "challenge": ("challenger",), "slice-validation": ("slice-validator",),
@@ -38,6 +41,8 @@ STATE = "jobs.json"
 RETRY = 120
 BID_AGAIN = 60                                     # (1.10.0) an open offer is bid for again at most this often
 KEEP = 14 * 86400
+ANNOUNCE_EVERY = 600                               # seconds between two announcements of an offer nobody won
+AGAIN = "re"                                       # first part of the code of a repeated announcement
 
 
 def P(d, *n):
@@ -78,6 +83,46 @@ def queue(d, kind, data):
     s["out"].append({"kind": kind, "data": data, "at": time.time(), "sent": 0})
     return s
 
+def unwon(m):
+    """Is this entry of `mine` an offer that may be announced?"""
+    return bool(m) and m.get("state") == "offered" and not m.get("winner")
+
+def job_link(d, i):
+    return {"repo": repo_name(d), "path": "jobs/%s/in" % i}
+
+def announce(d):
+    """Queue the repeats that are due (all it needs is in jobs.json, so it goes on after a restart): none while an
+    earlier announcement of the offer still waits for the broker; none for an item too long for the code."""
+    with locked(d):
+        s = load(d)
+        t, added = now(), False
+        waiting = {x["data"].get("job_id") for x in s["out"] if x["kind"] == "job" or x.get("again")}
+        for i, m in sorted(s["mine"].items()):
+            if not unwon(m) or i in waiting or m.get("stage") not in STAGES or \
+                    t - int(m.get("announce_at") or m.get("at") or t) < ANNOUNCE_EVERY:
+                continue
+            code = "%s:%s:%s" % (AGAIN, m["stage"], m.get("item"))
+            if not CODE_RE.match(code):
+                continue
+            if m.get("forgot"):                      # the broker knows the job no more: only a put announces it
+                try:
+                    link = job_link(d, i)
+                except Refused:
+                    continue
+                kind, data = "job", {"job_id": i, "stage": m["stage"], "item": m["item"], "link": link,
+                                     "size": int(m.get("size") or 0)}
+            else:
+                kind, data = "job_note", {"job_id": i, "type": "received", "code": code}
+            s["out"].append({"kind": kind, "data": data, "at": time.time(), "sent": 0, "again": True})
+            m["announce_at"] = t
+            added = True
+        if added:
+            save(d, s)
+
+def seen_at(v):
+    """When an offer of the network was last heard of (KEEP counts from here)."""
+    return int(v.get("again_at") or v.get("at") or 0)
+
 
 # ---------- the CLI (the supervisor) ----------
 def put(d, stage, item, src):
@@ -95,10 +140,11 @@ def put(d, stage, item, src):
         n = dbs.copy_tree(src, os.path.join(rd, "jobs", i, "in"))
         dbs.git_commit_push(rd, ["jobs/" + i], "job %s %s" % (stage, i))
     size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(os.path.join(rd, "jobs", i, "in")) for f in fs)
-    link = {"repo": repo_name(d), "path": "jobs/%s/in" % i}
+    link = job_link(d, i)
     with locked(d):
         s = queue(d, "job", {"job_id": i, "stage": stage, "item": item, "link": link, "size": size})
-        s["mine"][i] = {"stage": stage, "item": item, "at": now(), "state": "offered", "winner": None, "notes": []}
+        s["mine"][i] = {"stage": stage, "item": item, "at": now(), "state": "offered", "winner": None, "notes": [],
+                        "size": size}
         save(d, s)
     R.add_event(R.connect(d), "job_put", agent=stage, cd=i, note=item)
     return {"ok": True, "id": i, "stage": stage, "item": item, "files": n}
@@ -210,7 +256,7 @@ def clean(d):
                 s[k].pop(i)
                 shutil.rmtree(P(d, "jobs-in", i), ignore_errors=True)
                 shutil.rmtree(P(d, "jobs-out", i), ignore_errors=True)
-        for i in [i for i, v in s["seen"].items() if t - int(v.get("at") or t) > KEEP]:
+        for i in [i for i, v in s["seen"].items() if t - (seen_at(v) or t) > KEEP]:
             s["seen"].pop(i)
         save(d, s)
     return {"ok": True, "removed_from_repo": n}
@@ -350,20 +396,16 @@ async def on_event(svc, typ, b):
     if eb and jb and eb != jb:                       # (1.15.0) a job's events count only from its own broker
         return svc.log("market: %s of %s came from %s, the job lives on %s: not taken" % (typ, i, eb, jb))
     if typ == "job.offer":
-        _record(svc, "job_offered", i, data.get("stage"), "%s by %s" % (data.get("item"), frm))
-        with locked(d):
-            s = load(d)
-            s["seen"][i] = {"from": frm, "stage": data.get("stage"), "item": data.get("item"), "link": data.get("link"),
-                            "at": now(), "broker": eb or ""}
-            save(d, s)
-        await bid(svc, i)
+        await hear(svc, i, frm, data.get("stage"), data.get("item"), data.get("link"), eb)
+    elif typ == "job.note" and data.get("type") == "received" and str(data.get("code") or "").startswith(AGAIN + ":"):
+        await hear_again(svc, i, frm, str(data["code"]), eb)
     elif typ == "job.reopened":
         _record(svc, "job_reopened", i, data.get("stage"))
         s = load(d)
         if frm == me and i in s["mine"]:
             with locked(d):
                 s = load(d)
-                s["mine"][i].update(state="offered", winner=None)
+                s["mine"][i].update(state="offered", winner=None, announce_at=now())
                 save(d, s)
         with locked(d):                              # (1.10.0) open again: every free master may bid
             s2 = load(d)
@@ -397,10 +439,16 @@ async def on_event(svc, typ, b):
         with locked(d):
             s = load(d)
             m = s["mine"].get(i)
-            if data.get("type") == "cancel" and i in s["seen"] and s["seen"][i].get("from") == frm:
-                s["seen"][i]["closed"] = True        # (1.10.0) the asker took its offer back: never bid again
-            if m and data.get("type") in ("accepted", "started", "progress"):
+            if data.get("type") == "cancel":
+                # also an offer never seen here is marked: a repeat that comes late must not be bid for
+                v = s["seen"].setdefault(i, {"from": frm, "at": now()})
+                if v.get("from") == frm:
+                    v["closed"] = True               # (1.10.0) the asker took its offer back: never bid again
+                    v.pop("forgot", None)
+            if m and data.get("type") in ("accepted", "started", "progress") and \
+                    m["state"] in ("offered", "granted", "working", "cancelled"):   # a late note never takes a result back
                 m["state"] = "working"
+                m["winner"] = m.get("winner") or frm     # the grant was missed: taken all the same
                 m.setdefault("notes", []).append({"type": data["type"], "code": data.get("code"), "at": now()})
                 m["notes"] = m["notes"][-20:]
             save(d, s)
@@ -414,6 +462,7 @@ async def on_event(svc, typ, b):
             s = load(d)
             if i in s["seen"]:
                 s["seen"][i]["closed"] = True
+                s["seen"][i].pop("forgot", None)
                 save(d, s)
         s = load(d)
         if i in s["mine"]:
@@ -433,6 +482,51 @@ async def on_event(svc, typ, b):
         await send_out(svc)
     except Exception:
         pass
+
+async def hear(svc, i, frm, stage, item, link, eb):
+    """An offer of the network arrived: new, or one known here already (announced or put again). A known one stays the
+    same entry and record; what only said "the broker knows it no more" or "somebody has it" is lifted."""
+    d = svc.m.dir
+    with locked(d):
+        s = load(d)
+        v = s["seen"].get(i)
+        new, lifted = not v or v.get("from") != frm, False
+        if new:
+            s["seen"][i] = {"from": frm, "stage": stage, "item": item, "link": link, "at": now(), "broker": eb or ""}
+        else:
+            v["again_at"] = now()
+            if v.pop("forgot", None):                # closed by a bid answered unknown_job: not over
+                v.pop("closed", None)
+                lifted = True
+            if v.pop("taken", None):                 # unwon again (the reopening was missed here)
+                lifted = True
+        save(d, s)
+    if new:
+        _record(svc, "job_offered", i, stage, "%s by %s" % (item, frm))
+    if new or lifted:
+        await bid(svc, i)
+
+async def hear_again(svc, i, frm, code, eb):
+    """A repeated announcement: the offer as in job.offer, from the code and the job's id. Not recorded again."""
+    d = svc.m.dir
+    part = code.split(":", 2)
+    if len(part) != 3 or part[1] not in STAGES or not ITEM_RE.match(part[2]):
+        return svc.log("market: repeat of %s not understood" % i)
+    s = load(d)
+    if frm == seat(d) and not unwon(s["mine"].get(i)):
+        return
+    won = s["won"].get(i)
+    if won and won.get("from") == frm and won.get("state") != "given_back":
+        # won here and the asker still announces it: it missed the grant; tell it once more
+        data = {"job_id": i, "type": "accepted"}
+        with locked(d):
+            if not any(x["data"] == data for x in load(d)["out"]):
+                save(d, queue(d, "job_note", data))
+    try:
+        link = job_link(d, i)
+    except Refused:
+        link = None
+    await hear(svc, i, frm, part[1], part[2], link, eb)
 
 BACK_WAIT = (3600, 21600)   # a job given back here may be bid for again 1 hour after the 1st time, 6 hours after the 2nd
 
@@ -455,7 +549,7 @@ async def bid(svc, i):
     j = s["seen"].get(i)
     if not j or j.get("stage") not in STAGES or not may_bid(s["won"].get(i)) or not svc.m.works():
         return
-    if j.get("taken") or j.get("closed") or now() - int(j.get("at") or 0) > KEEP:
+    if j.get("taken") or j.get("closed") or now() - seen_at(j) > KEEP:
         return
     if busy(d, j["stage"]):
         return                                       # (1.10.0) NOT given up: tick() bids again once the stage is free
@@ -475,8 +569,13 @@ async def bid(svc, i):
     if over:
         with locked(d):
             s = load(d)
-            if i in s["seen"]:
-                s["seen"][i][over[0]] = over[1]
+            v = s["seen"].get(i)
+            if v:
+                if r.get("code") != "unknown_job":
+                    v.pop("forgot", None)
+                elif not v.get("closed"):
+                    v["forgot"] = True               # lifted when the offer arrives again
+                v[over[0]] = over[1]
                 save(d, s)
     svc.log("market: bid for %s (%s %s): %s" % (i, j["stage"], j.get("item"), "won" if r.get("won") else r.get("by") or
                                                (r.get("code") == "no_answer" and "no_answer: %s" % r.get("detail")) or
@@ -536,6 +635,7 @@ async def tick(svc):
     d = svc.m.dir
     if not os.path.exists(P(d, STATE)):
         return
+    announce(d)
     await send_out(svc)
     s, t = load(d), now()
     for i, j in s["won"].items():
@@ -549,7 +649,7 @@ async def tick(svc):
     # stage is free here (the slicer and the challenger ended their flow), every open offer of the network is bid for
     for i, j in sorted(s["seen"].items(), key=lambda x: x[1].get("at") or 0):
         if j.get("taken") or j.get("closed") or not may_bid(s["won"].get(i)) or \
-                t - int(j.get("at") or 0) > KEEP or t - int(j.get("bid_at") or 0) < BID_AGAIN:
+                t - seen_at(j) > KEEP or t - int(j.get("bid_at") or 0) < BID_AGAIN:
             continue
         r = await bid(svc, i)
         if r and r.get("code") == "no_answer":           # (1.15.5) not the other offers one by one as well
@@ -577,7 +677,10 @@ async def _send_out(svc):
         if q is not None and hasattr(svc.nc, "urls") and q.all_held(svc.nc.urls()):
             keep.append(x)
             continue
-        if t - x.get("sent", 0) < RETRY:
+        again = bool(x.get("again"))
+        if again and not unwon(load(d)["mine"].get(x["data"].get("job_id"))):
+            continue                                 # won, cancelled, done or closed meanwhile: not announced
+        if t - x.get("sent", 0) < (ANNOUNCE_EVERY if again else RETRY):
             keep.append(x)
             continue
         # (1.15.0) a job lives on ONE broker: a new offer takes the next broker that is up, once, and keeps it (sent
@@ -605,6 +708,17 @@ async def _send_out(svc):
             svc.log("market: %s %s: no answer from the broker (%s): sent again later" % (
                 x["kind"], x["data"].get("job_id"), r.get("detail")))
         x["sent"] = t
+        if again or x["kind"] == "job":              # the next repeat counts from here
+            with locked(d):
+                s3 = load(d)
+                m = s3["mine"].get(x["data"].get("job_id"))
+                if m:
+                    m["announce_at"] = now()
+                    if x["kind"] == "job" and r.get("ok"):
+                        m.pop("forgot", None)
+                    elif again and x["kind"] == "job_note" and r.get("code") == "unknown_job":
+                        m["forgot"] = True           # put again, with the same id, at the next interval
+                    save(d, s3)
         if r.get("ok") or r.get("code") in ("unknown_job", "not_winner", "not_owner", "taken", "bad_job"):
             if not r.get("ok"):
                 svc.log("market: %s %s refused (%s)" % (x["kind"], x["data"].get("job_id"), r.get("code")))
